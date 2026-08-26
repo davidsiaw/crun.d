@@ -132,9 +132,15 @@ the above things are available for python and node too! Just go .python.ports or
 language runtime.
 
 What it mounts if present: your `skills/` and `extensions/` (read-write, so the
-agent's work is saved), `settings.json` / `models.json` / `trust.json` (read
-only), `auth.json` (read only, so pi can reach a model), and any prompt/context
-files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`).
+agent's work is saved), `settings.json` / `models.json` (read only), `auth.json`
+(read-**write** — pi writes it on `/login` and on OAuth refresh, so `:ro` breaks
+both), and any prompt/context files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`,
+`APPEND_SYSTEM.md`). `trust.json` is *not* mounted at all — the container
+generates a writable one that pre-trusts the project dir.
+
+To keep the model secret out of `auth.json`, write the key as `"$MY_VAR"` (pi
+resolves `$VAR` and `!command` values at read time) and forward the value via
+`pa.openv` below. The host file then contains only variable names.
 
 The image can also ship its own skills and extensions (baked at `/opt/pa`),
 loaded on top of your host ones. Those live in the image repo, not here.

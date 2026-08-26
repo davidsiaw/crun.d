@@ -22,6 +22,23 @@ if [ "${1:-}" = "update" ]; then
   exec docker pull "$IMAGE"
 fi
 MISE_VOLUME="${MISE_VOLUME:-pi-sandbox-mise}"
+
+# Docker volumes for pi's npm package store and npm's own cache.
+#
+# `packages` in settings.json is installed with npm at EVERY startup, and in a
+# throwaway container that means a cold install every launch: measured 4.8s with
+# an empty npm cache, 0.66s warm, versus 0.55s with nothing to install -- and it
+# runs BEFORE session_start, so the user sits and watches it. Persisting the
+# store in a volume makes the second and later launches skip the work entirely.
+#
+# Volumes rather than bind mounts of ~/.pi/agent/npm: the host's copy was built
+# for the host (a native module compiled on macOS is useless to a Linux
+# container), and the agent should not be able to write into the real store
+# anyway. New volumes inherit the image dir's 0777, so any --user uid can write.
+#
+# Set either to an empty string to opt out and get the old cold-install behaviour.
+PA_NPM_VOLUME="${PA_NPM_VOLUME-pi-sandbox-npm}"
+PA_NPM_CACHE_VOLUME="${PA_NPM_CACHE_VOLUME-pi-sandbox-npm-cache}"
 PI_HOME="$HOME/.pi"
 
 # --sudo: give the agent root inside the container for THIS run only.
@@ -45,7 +62,20 @@ if [ "${1:-}" = "--sudo" ]; then
   shift
 fi
 
-docker volume inspect "$MISE_VOLUME" >/dev/null 2>&1 || docker volume create "$MISE_VOLUME" >/dev/null
+# One `docker volume inspect` for all of them, not one per volume: each docker
+# CLI call is a round trip to the daemon, and this runs before anything is on
+# screen. Names that come back missing are created; a name we do not use is
+# simply never asked for.
+pa_volumes=("$MISE_VOLUME")
+[ -n "$PA_NPM_VOLUME" ] && pa_volumes+=("$PA_NPM_VOLUME")
+[ -n "$PA_NPM_CACHE_VOLUME" ] && pa_volumes+=("$PA_NPM_CACHE_VOLUME")
+pa_have_volumes="$(docker volume inspect --format '{{.Name}}' "${pa_volumes[@]}" 2>/dev/null || true)"
+for pa_vol in "${pa_volumes[@]}"; do
+  case $'\n'"$pa_have_volumes"$'\n' in
+    *$'\n'"$pa_vol"$'\n'*) continue ;;
+  esac
+  docker volume create "$pa_vol" >/dev/null
+done
 
 mkdir -p "$PI_HOME/agent/skills" "$PI_HOME/agent/extensions"
 mkdir -p "$PWD/.pi-sessions"
@@ -60,6 +90,14 @@ mounts=(
   -v "$PI_HOME/agent/skills:/home/agent/.pi/agent/skills"
   -v "$PI_HOME/agent/extensions:/home/agent/.pi/agent/extensions"
 )
+
+# See the PA_NPM_VOLUME comment above; both volumes were created in the batch.
+if [ -n "$PA_NPM_VOLUME" ]; then
+  mounts+=(-v "$PA_NPM_VOLUME:/home/agent/.pi/agent/npm")
+fi
+if [ -n "$PA_NPM_CACHE_VOLUME" ]; then
+  mounts+=(-v "$PA_NPM_CACHE_VOLUME:/home/agent/.npm")
+fi
 
 # PA_PACKAGES / ~/.pi/agent/pa.packages -- private pi packages loaded from disk.
 #
@@ -156,6 +194,11 @@ fi
 
 env_args=()
 
+# mtime in epoch seconds. GNU and BSD stat disagree on flags, so ask both.
+pa_mtime() {
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
+}
+
 if [ -n "$pa_pkg_dsts" ]; then
   env_args+=(-e "PA_LOCAL_PACKAGES=$pa_pkg_dsts")
 fi
@@ -168,21 +211,61 @@ if [ -f "$PI_HOME/agent/pa.env" ]; then
 fi
 
 if [ -f "$PI_HOME/agent/pa.openv" ] && command -v op >/dev/null 2>&1; then
-  while IFS= read -r line; do
-    case "$line" in ''|'#'*) continue ;; esac
-    name="${line%%=*}"
-    spec="${line#*=}"
-    item="${spec%%:*}"; rest="${spec#*:}"
-    field="${rest%%:*}"; vault=""
-    [ "$rest" != "$field" ] && vault="${rest#*:}"
-    op_cmd=(op item get --reveal "$item" --fields "label=$field")
-    [ -n "$vault" ] && op_cmd+=(--vault "$vault")
-    if value="$("${op_cmd[@]}" 2>/dev/null)"; then
-      env_args+=(-e "$name=$value")
-    else
-      echo "pa: warning: could not resolve $name from 1Password ($item)" >&2
+  # 1Password lookups are the slowest thing in this script: one `op item get`
+  # per line, each a network round trip (0.5-2s), and the first one of a session
+  # can block on a biometric prompt. With several lines that is most of the delay
+  # before pi appears.
+  #
+  # Caching them means WRITING SECRETS TO DISK IN PLAINTEXT, so it is opt-in and
+  # off by default -- a launcher must not quietly turn a vault into a file:
+  #
+  #   PA_OPENV_CACHE_TTL=43200 pa      # cache resolved values for 12h
+  #
+  # The file is 0600 inside a 0700 dir, keyed by the contents of pa.openv, so
+  # editing pa.openv invalidates it. Delete ~/.cache/pa to purge.
+  pa_openv_ttl="${PA_OPENV_CACHE_TTL:-0}"
+  pa_openv_cache=""      # where to write a fresh resolve; empty = do not cache
+  pa_openv_replayed=0    # 1 once a fresh cache has supplied every value
+  if [ "$pa_openv_ttl" -gt 0 ] 2>/dev/null; then
+    pa_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/pa"
+    mkdir -p "$pa_cache_dir"
+    chmod 0700 "$pa_cache_dir" 2>/dev/null || true
+    pa_openv_key="$(cksum < "$PI_HOME/agent/pa.openv" | tr -d ' ')"
+    pa_openv_cache="$pa_cache_dir/openv.$pa_openv_key"
+    # Fresh cache: replay it and skip `op` entirely.
+    if [ -f "$pa_openv_cache" ] \
+      && [ "$(( $(date +%s) - $(pa_mtime "$pa_openv_cache") ))" -lt "$pa_openv_ttl" ]; then
+      while IFS= read -r line; do
+        [ -n "$line" ] && env_args+=(-e "$line")
+      done < "$pa_openv_cache"
+      pa_openv_replayed=1
     fi
-  done < "$PI_HOME/agent/pa.openv"
+  fi
+
+  if [ "$pa_openv_replayed" = 0 ]; then
+    pa_openv_new=""
+    while IFS= read -r line; do
+      case "$line" in ''|'#'*) continue ;; esac
+      name="${line%%=*}"
+      spec="${line#*=}"
+      item="${spec%%:*}"; rest="${spec#*:}"
+      field="${rest%%:*}"; vault=""
+      [ "$rest" != "$field" ] && vault="${rest#*:}"
+      op_cmd=(op item get --reveal "$item" --fields "label=$field")
+      [ -n "$vault" ] && op_cmd+=(--vault "$vault")
+      if value="$("${op_cmd[@]}" 2>/dev/null)"; then
+        env_args+=(-e "$name=$value")
+        pa_openv_new="${pa_openv_new}${name}=${value}"$'\n'
+      else
+        echo "pa: warning: could not resolve $name from 1Password ($item)" >&2
+      fi
+    done < "$PI_HOME/agent/pa.openv"
+    # Only when caching was asked for, and only after a fully successful pass:
+    # caching a partial resolve would pin a failure for the whole TTL.
+    if [ -n "$pa_openv_cache" ] && [ -n "$pa_openv_new" ]; then
+      ( umask 077; printf '%s' "$pa_openv_new" > "$pa_openv_cache" )
+    fi
+  fi
 fi
 
 # Tailnet hostnames — lets the container resolve e.g. my-mac.tail12345.ts.net
@@ -203,18 +286,37 @@ fi
 # /etc/hosts entries. The container's DNS is left at docker's default, which is
 # never broken, and nothing has to be patched at startup.
 host_args=()
-if command -v tailscale >/dev/null 2>&1 && ts_status="$(tailscale status 2>/dev/null)"; then
+# The two `tailscale status` calls below cost a round trip to tailscaled each and
+# happen before anything is on screen, so the resulting --add-host list is cached.
+# It is a name->100.x snapshot of the tailnet, which changes only when peers come
+# and go, so a short TTL is plenty. PA_TS_CACHE_TTL=0 disables it.
+pa_ts_ttl="${PA_TS_CACHE_TTL:-300}"
+pa_ts_cache=""
+if [ "$pa_ts_ttl" -gt 0 ] 2>/dev/null; then
+  pa_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/pa"
+  mkdir -p "$pa_cache_dir"
+  pa_ts_cache="$pa_cache_dir/tailnet-hosts"
+fi
+if [ -n "$pa_ts_cache" ] && [ -f "$pa_ts_cache" ] \
+  && [ "$(( $(date +%s) - $(pa_mtime "$pa_ts_cache") ))" -lt "$pa_ts_ttl" ]; then
+  while IFS= read -r pa_ts_line; do
+    [ -n "$pa_ts_line" ] && host_args+=(--add-host "$pa_ts_line")
+  done < "$pa_ts_cache"
+elif command -v tailscale >/dev/null 2>&1 && ts_status="$(tailscale status 2>/dev/null)"; then
   # Top-level scalar in `tailscale status --json`, e.g. "tail12345.ts.net".
   ts_suffix="$(tailscale status --json 2>/dev/null \
     | sed -n 's/.*"MagicDNSSuffix"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
   if [ -n "$ts_suffix" ]; then
     # `tailscale status` columns: <100.x ip> <hostname> <owner> <os> <state>.
     # The IP filter also drops the header/health-check lines.
+    pa_ts_new=""
     while read -r ts_ip ts_host _; do
       case "$ts_ip" in 100.*) ;; *) continue ;; esac
       [ -n "$ts_host" ] || continue
       host_args+=(--add-host "$ts_host.$ts_suffix:$ts_ip")
+      pa_ts_new="${pa_ts_new}${ts_host}.${ts_suffix}:${ts_ip}"$'\n'
     done <<< "$ts_status"
+    [ -n "$pa_ts_cache" ] && printf '%s' "$pa_ts_new" > "$pa_ts_cache"
   fi
 fi
 
