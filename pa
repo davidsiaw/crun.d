@@ -178,8 +178,31 @@ if [ -f "$PI_HOME/agent/settings.json" ]; then
   mounts+=(-v "$PI_HOME/agent/settings.json:/opt/pa/settings.host.json:ro")
 fi
 
+# auth.json is staged READ-ONLY and seeded, never mounted at pi's real path.
+#
+# pi WRITES auth.json -- on a completed /login, and on an OAuth refresh when a
+# stored credential is within five minutes of expiry. That left only bad options
+# while the host file was mounted at the real path: `:ro` and the session dies
+# with EACCES the first time either fires (an api-key-only setup looks fine for
+# weeks, then breaks the day you log into an OAuth provider), or rw and a
+# disposable container can rewrite the credentials file on the host.
+#
+# So: mount it read-only at a staging path, and let the entrypoint's
+# seed-auth.sh copy it into the ephemeral home. pi gets a writable file, the host
+# file cannot be touched, and nothing is left behind on exit. Same approach as
+# settings.json and trust.json.
+#
+# Nothing is lost for anthropic-oauth, whose real tokens live in the persisted
+# ~/.pi/agent/auth2api mount above: seed-auth.sh rebuilds its auth.json entry
+# from the newest claude-*.json, so a disposable auth.json costs no re-login.
+# pi-NATIVE OAuth providers (anthropic subscription, gemini) do need a fresh
+# login per container, since their tokens live only in auth.json.
+#
+# The inline fallback in the pi launch block at the bottom of this script covers
+# an image too old to have seed-auth.sh -- without it, a new launcher on an old
+# image would leave the container with no credentials at all.
 if [ "${MOUNT_AUTH:-1}" != "0" ] && [ -f "$PI_HOME/agent/auth.json" ]; then
-  mounts+=(-v "$PI_HOME/agent/auth.json:/home/agent/.pi/agent/auth.json")
+  mounts+=(-v "$PI_HOME/agent/auth.json:/opt/pa/auth.host.json:ro")
 fi
 
 for cf in AGENTS.md CLAUDE.md; do
@@ -506,6 +529,14 @@ exec docker run --pull=missing --rm $TTY_FLAGS \
     [ -d /opt/spice/client ] && export PATH="/opt/spice/client:$PATH"
 
     pi_args=(--session-dir "$PWD/.pi-sessions")
+    # Fallback for an image predating seed-auth.sh: stage the read-only host copy
+    # into the writable ephemeral home ourselves. A newer image has already done
+    # this (including rebuilding the anthropic-oauth entry from the persisted
+    # token file, which this cannot do), so only act when nothing is there.
+    if [ -f /opt/pa/auth.host.json ] && [ ! -f "$HOME/.pi/agent/auth.json" ]; then
+      mkdir -p "$HOME/.pi/agent"
+      ( umask 077; cat /opt/pa/auth.host.json > "$HOME/.pi/agent/auth.json" ) || true
+    fi
     # Auto-trust the project dir: pa is always launched deliberately in the cwd
     # you want to work in, and the container is disposable, so the interactive
     # trust prompt is pure friction. Opt out by passing --no-approve after "pa".

@@ -133,10 +133,16 @@ language runtime.
 
 What it mounts if present: your `skills/` and `extensions/` (read-write, so the
 agent's work is saved), `settings.json` / `models.json` (read only), `auth.json`
-(read-**write** — pi writes it on `/login` and on OAuth refresh, so `:ro` breaks
-both), and any prompt/context files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`,
+(read only at a **staging** path — the entrypoint seeds a writable copy into the
+container, because pi writes that file on `/login` and on OAuth refresh, and a
+throwaway container has no business writing your host credentials), and any
+prompt/context files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`,
 `APPEND_SYSTEM.md`). `trust.json` is *not* mounted at all — the container
 generates a writable one that pre-trusts the project dir.
+
+`~/.pi/agent/auth2api` *is* mounted read-write and persists: that is where the
+anthropic-oauth tokens actually live, so logging in survives the container even
+though `auth.json` does not.
 
 To keep the model secret out of `auth.json`, write the key as `"$MY_VAR"` (pi
 resolves `$VAR` and `!command` values at read time) and forward the value via
