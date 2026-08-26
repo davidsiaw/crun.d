@@ -162,10 +162,14 @@ stay with the project rather than in the throwaway container home.
 Secrets/env vars are forwarded, not mounted, from two sources (later wins):
 
 - `~/.pi/agent/pa.env` - plain `KEY=value` lines, e.g. `MY_ENV_VAR=some-value`
+  (a bare `MY_VAR` with no `=` inherits it from your shell)
 - `~/.pi/agent/pa.openv` - live 1password lookups, one per line, same idea as
   crun's `.openv` but line-format: `ENVNAME=item:field` or
   `ENVNAME=item:field:vault`. Needs the `op` CLI signed in; the secret is
-  pulled at launch and never written to disk.
+  pulled at launch and never written to disk, and is forwarded as `-e NAME`
+  (no `=`) so it never lands in the host's `ps` output. `field` matches the
+  field **label**; a label that resolves to an empty value is warned about
+  loudly rather than forwarded blank. The file must be LF and end in a newline.
 
 Environment Variables
 ---------------------

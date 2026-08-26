@@ -133,7 +133,11 @@ while IFS= read -r pa_pkg_line; do
 done <<< "$(printf '%s' "${PA_PACKAGES:-}" | tr ':,' '\n\n')"
 
 if [ -f "$PI_HOME/agent/pa.packages" ]; then
-  while IFS= read -r line; do
+  # `|| [ -n "$line" ]`: read returns non-zero on a final line with no trailing
+  # newline, having already assigned it. Without this the last line of a file not
+  # ending in \n is silently dropped -- and an editor or `printf` without \n
+  # produces exactly that. Same on every config loop below.
+  while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|'#'*) continue ;; esac
     pa_pkg_srcs+=("$line")
   done < "$PI_HOME/agent/pa.packages"
@@ -199,12 +203,39 @@ pa_mtime() {
   stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
+# Forward NAME=VALUE to the container WITHOUT putting VALUE in the docker argv.
+#
+# `docker run -e NAME=value` publishes the value in the launcher's command line,
+# so every secret resolved from 1Password is readable by any process on the host
+# (`ps -ef`, /proc) for the whole life of the session. `-e NAME` with no `=` makes
+# docker inherit the value from its OWN environment instead, so it never appears
+# in an argv. (It is still visible in `docker inspect` on the container -- that is
+# unavoidable with -e, and anyone who can reach the docker socket already owns the
+# host.)
+#
+# The name is validated because it is about to be used in `export`: a malformed
+# line like `foo bar=x` would make export fail, and under `set -e` that would kill
+# the launcher rather than skip one variable.
+pa_export_env() {
+  case "$1" in
+    ''|*[!A-Za-z0-9_]*|[0-9]*)
+      echo "pa: warning: skipping invalid env var name: $1" >&2
+      return 1 ;;
+  esac
+  export "$1=$2"
+  env_args+=(-e "$1")
+}
+
 if [ -n "$pa_pkg_dsts" ]; then
   env_args+=(-e "PA_LOCAL_PACKAGES=$pa_pkg_dsts")
 fi
 
 if [ -f "$PI_HOME/agent/pa.env" ]; then
-  while IFS= read -r line; do
+  # Passed through as-is, not via pa_export_env: a bare `FOO` line (no `=`) means
+  # "inherit FOO from my shell", which is existing behaviour worth keeping. These
+  # values are already plaintext on disk by definition, so hiding them from `ps`
+  # buys nothing.
+  while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|'#'*) continue ;; esac
     env_args+=(-e "$line")
   done < "$PI_HOME/agent/pa.env"
@@ -235,8 +266,9 @@ if [ -f "$PI_HOME/agent/pa.openv" ] && command -v op >/dev/null 2>&1; then
     # Fresh cache: replay it and skip `op` entirely.
     if [ -f "$pa_openv_cache" ] \
       && [ "$(( $(date +%s) - $(pa_mtime "$pa_openv_cache") ))" -lt "$pa_openv_ttl" ]; then
-      while IFS= read -r line; do
-        [ -n "$line" ] && env_args+=(-e "$line")
+      while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        pa_export_env "${line%%=*}" "${line#*=}" || continue
       done < "$pa_openv_cache"
       pa_openv_replayed=1
     fi
@@ -244,7 +276,7 @@ if [ -f "$PI_HOME/agent/pa.openv" ] && command -v op >/dev/null 2>&1; then
 
   if [ "$pa_openv_replayed" = 0 ]; then
     pa_openv_new=""
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in ''|'#'*) continue ;; esac
       name="${line%%=*}"
       spec="${line#*=}"
@@ -253,11 +285,18 @@ if [ -f "$PI_HOME/agent/pa.openv" ] && command -v op >/dev/null 2>&1; then
       [ "$rest" != "$field" ] && vault="${rest#*:}"
       op_cmd=(op item get --reveal "$item" --fields "label=$field")
       [ -n "$vault" ] && op_cmd+=(--vault "$vault")
-      if value="$("${op_cmd[@]}" 2>/dev/null)"; then
-        env_args+=(-e "$name=$value")
-        pa_openv_new="${pa_openv_new}${name}=${value}"$'\n'
-      else
+      # An empty result is reported separately from a failed one. `op` exits 0
+      # when the item exists but the field is blank or the label matched a
+      # different, empty field -- and an empty value is WORSE than none: pi treats
+      # `"$VAR"` resolving to "" as unresolvable, drops the whole provider from
+      # composition, and the user sees only `No models match "<model>"` with
+      # nothing about credentials anywhere. Silence here cost a debugging session.
+      if ! value="$("${op_cmd[@]}" 2>/dev/null)"; then
         echo "pa: warning: could not resolve $name from 1Password ($item)" >&2
+      elif [ -z "$value" ]; then
+        echo "pa: warning: $name resolved EMPTY from 1Password ($item, label=$field) -- wrong field label? not forwarding it" >&2
+      elif pa_export_env "$name" "$value"; then
+        pa_openv_new="${pa_openv_new}${name}=${value}"$'\n'
       fi
     done < "$PI_HOME/agent/pa.openv"
     # Only when caching was asked for, and only after a fully successful pass:
