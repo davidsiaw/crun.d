@@ -526,7 +526,13 @@ exec docker run --pull=missing --rm $TTY_FLAGS \
   "$IMAGE" \
   bash -lc '
     # Spice publishes a stand-in heighliner here when a spice server is up.
-    [ -d /opt/spice/client ] && export PATH="/opt/spice/client:$PATH"
+    # Without spice, a stub from the image says so instead of "command not
+    # found", which agents read as "install the stack here".
+    if [ -d /opt/spice/client ]; then
+      export PATH="/opt/spice/client:$PATH"
+    elif [ -d /opt/pa/spice-fallback/bin ]; then
+      export PATH="$PATH:/opt/pa/spice-fallback/bin"
+    fi
 
     pi_args=(--session-dir "$PWD/.pi-sessions")
     # Fallback for an image predating seed-auth.sh: stage the read-only host copy
@@ -544,7 +550,13 @@ exec docker run --pull=missing --rm $TTY_FLAGS \
     [ -d /opt/pa/skills ] && pi_args+=(--skill /opt/pa/skills)
     # Shipped by spice, so the agent knows heighliner is available and that the
     # absent docker socket is deliberate.
-    [ -d /opt/spice/skills ] && pi_args+=(--skill /opt/spice/skills)
+    # Without spice, the short fallback skill from the image, of the same name, tells the
+    # agent heighliner is unavailable and to ask for `sp up`. One or the other.
+    if [ -d /opt/spice/skills ]; then
+      pi_args+=(--skill /opt/spice/skills)
+    elif [ -d /opt/pa/spice-fallback/skills ]; then
+      pi_args+=(--skill /opt/pa/spice-fallback/skills)
+    fi
     for ext in /opt/pa/extensions/*/; do
       [ -f "${ext}index.ts" ] && pi_args+=(-e "${ext%/}")
     done
